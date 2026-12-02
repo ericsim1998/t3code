@@ -17,6 +17,8 @@ export function UsageAccessReads({ driver }: { readonly driver: ProviderDriverKi
       return <T>Reads its conversation history.</T>;
     case "cursor":
       return <T>Asks Grok Build for your account's usage, using the API key you gave T3 Code.</T>;
+    case "acpRegistry":
+      return <T>Reads its Dropstone sign-in to ask Dropstone for your weekly limits.</T>;
     default:
       return <T>Reads its session history.</T>;
   }

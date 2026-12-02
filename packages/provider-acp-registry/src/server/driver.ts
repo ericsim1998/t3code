@@ -25,8 +25,10 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HttpClient from "effect/http/HttpClient";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { withUsageAccess } from "@t3tools/provider-core/server/usageLimits";
 import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "./adapter.ts";
 import { makeAcpRegistryTextGeneration } from "./textGeneration.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
@@ -65,6 +67,7 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistryAuth from "./auth.ts";
 import * as AcpRegistryAuthenticationState from "./authenticationState.ts";
+import { readDropstoneUsageLimits } from "./dropstoneUsageLimits.ts";
 import {
   acpRegistryCurrentModelOptions,
   acpRegistryModelsToDiscover,
@@ -610,7 +613,23 @@ export const checkAcpRegistryProviderReadiness = Effect.fn(
 export type AcpRegistryDriverEnv =
   | AcpRegistryAdapterV2DriverEnv
   | Digest.Digest
+  | HttpClient.HttpClient
   | ProviderHost.ProviderHost;
+
+const DROPSTONE_COMMAND = "dropstone";
+
+/** Only Dropstone agents report weekly usage; the driver hosts many unrelated agents. */
+function isDropstoneAgent(config: AcpRegistrySettings): boolean {
+  if (config.agentId.trim().toLowerCase().includes(DROPSTONE_COMMAND)) return true;
+  if (config.source !== "local") return false;
+  const base =
+    config.commandPath
+      .trim()
+      .toLowerCase()
+      .split(/[/\\]+/)
+      .pop() ?? "";
+  return base === DROPSTONE_COMMAND || base === `${DROPSTONE_COMMAND}.exe`;
+}
 
 export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryDriverEnv> = {
   driverKind: DRIVER_KIND,
@@ -628,6 +647,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     accentColor,
     environment,
     enabled,
+    usageAccess = Effect.succeed(false),
     config,
   }) {
     const catalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
@@ -645,6 +665,8 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     }
     const random = yield* SecureRandom.SecureRandom;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const httpClient = yield* HttpClient.HttpClient;
+    const digest = yield* Digest.Digest;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const hostEnvironment = yield* HostProcess.Environment;
@@ -778,6 +800,27 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         yield* coordinator.getUrlAuthAction(instanceId),
       );
     });
+    // Dropstone reports one weekly pool; other registry agents have no usage to read.
+    const checkDropstoneUsageLimits = withUsageAccess(
+      usageAccess,
+      readDropstoneUsageLimits({
+        enabled: effectiveConfig.enabled,
+        environment: processEnvironment,
+      }),
+    ).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(HttpClient.HttpClient, httpClient),
+      Effect.provideService(Digest.Digest, digest),
+    );
+    const attachDropstoneUsageLimits = Effect.fn("AcpRegistryDriver.attachDropstoneUsageLimits")(
+      function* (provider: ServerProvider) {
+        if (!isDropstoneAgent(effectiveConfig) || !provider.installed) return provider;
+        // readDropstoneUsageLimits is total: failures become probeFailed snapshots.
+        const usageLimits = yield* checkDropstoneUsageLimits;
+        return { ...provider, usageLimits };
+      },
+    );
     // A local executable's version comes only from probing it, so readiness checks reuse the last report.
     const reportedLocalVersion = yield* Ref.make<string | null>(null);
     const checkProvider = checkAcpRegistryProviderReadiness(readinessInput).pipe(
@@ -792,6 +835,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ),
       ),
       Effect.flatMap(withLiveRuntimeState),
+      Effect.flatMap(attachDropstoneUsageLimits),
     );
     const modelsToDiscover = Effect.fn("AcpRegistryDriver.modelsToDiscover")(function* (
       provider: ServerProvider,
